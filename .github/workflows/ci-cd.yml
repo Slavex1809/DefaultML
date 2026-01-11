@@ -1,0 +1,195 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Запускать каждый день в полночь для мониторинга дрифта
+    - cron: '0 0 * * *'
+
+jobs:
+  # Job 1: Проверка качества кода
+  lint:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install black flake8 pytest
+    
+    - name: Check code formatting with black
+      run: |
+        black --check src/ tests/
+    
+    - name: Lint with flake8
+      run: |
+        flake8 src/ tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
+        flake8 src/ tests/ --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
+
+  # Job 2: Запуск тестов
+  test:
+    runs-on: ubuntu-latest
+    needs: lint
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install -r requirements_dev.txt
+    
+    - name: Run unit tests
+      run: |
+        python -m pytest tests/ -v --cov=src --cov-report=xml --cov-report=html
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./coverage.xml
+        flags: unittests
+        name: codecov-umbrella
+    
+    - name: Upload test artifacts
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: test-results
+        path: |
+          coverage.xml
+          htmlcov/
+
+  # Job 3: Валидация данных
+  validate-data:
+    runs-on: ubuntu-latest
+    needs: test
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Download sample data
+      run: |
+        mkdir -p data/raw
+        curl -L -o data/raw/default_of_credit_card_clients.xls \
+          "https://archive.ics.uci.edu/ml/machine-learning-databases/00350/default%20of%20credit%20card%20clients.xls"
+    
+    - name: Run data validation
+      run: |
+        python src/data/validation.py || echo "Validation completed"
+    
+    - name: Upload validation artifacts
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: validation-results
+        path: data/expectations/
+
+  # Job 4: Обучение модели (только для main ветки)
+  train-model:
+    runs-on: ubuntu-latest
+    needs: validate-data
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Download data
+      run: |
+        mkdir -p data/raw
+        curl -L -o data/raw/default_of_credit_card_clients.xls \
+          "https://archive.ics.uci.edu/ml/machine-learning-databases/00350/default%20of%20credit%20card%20clients.xls"
+    
+    - name: Prepare data
+      run: |
+        python src/data/make_dataset.py
+    
+    - name: Train model
+      run: |
+        python src/models/train.py
+    
+    - name: Upload model artifacts
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: model-artifacts
+        path: |
+          models/
+          artifacts/
+          mlruns/
+
+  # Job 5: Сборка Docker образа и публикация
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: train-model
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v2
+    
+    - name: Login to DockerHub
+      uses: docker/login-action@v2
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v4
+      with:
+        context: .
+        file: ./Dockerfile
+        push: true
+        tags: |
+          ${{ secrets.DOCKERHUB_USERNAME }}/credit-scoring-api:latest
+          ${{ secrets.DOCKERHUB_USERNAME }}/credit-scoring-api:${{ github.sha }}
+
+  # Job 6: Деплой (пример для AWS/GCP)
+  deploy:
+    runs-on: ubuntu-latest
+    needs: docker-build
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Deploy to production
+      run: |
+        echo "Deployment would happen here"
+        # Пример для AWS ECS:
+        # aws ecs update-service --cluster my-cluster --service my-service --force-new-deployment

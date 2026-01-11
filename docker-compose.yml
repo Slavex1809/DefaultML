@@ -1,0 +1,71 @@
+version: '3.8'
+
+services:
+  # Основное API приложение
+  api:
+    build: .
+    container_name: credit-scoring-api
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONPATH=/app/src
+      - PYTHONUNBUFFERED=1
+      - MLFLOW_TRACKING_URI=file:///app/mlruns
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./mlruns:/app/mlruns
+      - ./artifacts:/app/artifacts
+    command: uvicorn src.api.app:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - ml-network
+
+  # Jupyter для разработки и анализа
+  jupyter:
+    build: .
+    container_name: credit-scoring-jupyter
+    ports:
+      - "8888:8888"
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
+    volumes:
+      - ./notebooks:/app/notebooks
+      - ./data:/app/data
+      - ./src:/app/src
+    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=''
+    networks:
+      - ml-network
+
+  # MLflow UI для мониторинга экспериментов
+  mlflow:
+    build: .
+    container_name: credit-scoring-mlflow
+    ports:
+      - "5000:5000"
+    environment:
+      - MLFLOW_TRACKING_URI=file:///app/mlruns
+    volumes:
+      - ./mlruns:/app/mlruns
+    command: mlflow ui --host 0.0.0.0 --port 5000
+    networks:
+      - ml-network
+
+  # Тестирование
+  tests:
+    build: .
+    container_name: credit-scoring-tests
+    volumes:
+      - ./tests:/app/tests
+      - ./src:/app/src
+    command: python -m pytest tests/ -v --cov=src --cov-report=html:coverage_report
+    networks:
+      - ml-network
+
+networks:
+  ml-network:
+    driver: bridge

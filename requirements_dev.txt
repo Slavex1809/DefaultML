@@ -1,0 +1,5 @@
+-r requirements.txt
+pre-commit==3.5.0
+ipython==8.17.2
+jupyterlab==4.0.10
+pytest-mock==3.12.0

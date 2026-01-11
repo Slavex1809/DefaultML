@@ -1,0 +1,38 @@
+name: DVC Pipeline
+
+on:
+  workflow_dispatch:  # Ручной запуск
+  schedule:
+    # Запускать каждую неделю для обновления модели
+    - cron: '0 0 * * 0'
+
+jobs:
+  dvc-pipeline:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install DVC
+      run: pip install dvc dvc-gdrive
+    
+    - name: Configure DVC
+      run: |
+        dvc remote add -d myremote gdrive://your-gdrive-folder-id
+        dvc pull
+    
+    - name: Run DVC pipeline
+      run: |
+        dvc repro
+    
+    - name: Push results to DVC remote
+      run: |
+        dvc push
+    
+    - name: Commit and push changes
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        git add .
+        git commit -m "Update DVC pipeline results" || echo "No changes to commit"
+        git push
