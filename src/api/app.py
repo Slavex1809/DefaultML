@@ -1,32 +1,29 @@
-from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
+﻿"""
+FastAPI приложение для кредитного скоринга
+"""
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.openapi.utils import get_openapi
 import uvicorn
 import pandas as pd
 import numpy as np
-import joblib
-import logging
-import time
-from datetime import datetime
-from typing import Dict, List, Optional
-from pathlib import Path
+import json
 import sys
+from pathlib import Path
+from datetime import datetime
+from typing import List, Optional
 
-# Добавляем src в путь для импортов
+# Добавляем путь для импорта
 sys.path.append(str(Path(__file__).parent.parent))
 
-from .schemas import (
-    PredictionInput, PredictionOutput,
-    BatchPredictionInput, BatchPredictionOutput,
-    ModelInfo, HealthCheck
-)
-from src.models.predict import ModelPredictor
-
-# Настройка логирования
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# Импорты из нашего проекта
+try:
+    from src.models.predict import ModelPredictor, model_predictor
+    from pydantic import BaseModel, Field, validator
+except ImportError as e:
+    print(f"Warning: {e}")
+    # Fallback импорты
+    from pydantic import BaseModel, Field
 
 # Создаем FastAPI приложение
 app = FastAPI(
@@ -41,117 +38,154 @@ app = FastAPI(
 # Настройка CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # В продакшене указать конкретные домены
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Глобальные переменные
-model_predictor: Optional[ModelPredictor] = None
-API_VERSION = "1.0.0"
-START_TIME = datetime.now()
-
-def load_model():
-    """Загрузка модели при старте приложения"""
-    global model_predictor
-    try:
-        # Ищем последнюю обученную модель
-        models_dir = Path("models")
-        if models_dir.exists():
-            # Ищем файлы моделей
-            model_files = list(models_dir.glob("model_*.joblib"))
-            if model_files:
-                # Берем самую свежую модель
-                latest_model = max(model_files, key=lambda x: x.stat().st_mtime)
-                logger.info(f"Загрузка модели: {latest_model}")
-                
-                # Загружаем модель
-                model = joblib.load(latest_model)
-                
-                # Создаем предсказатель
-                model_predictor = ModelPredictor(model)
-                
-                # Загружаем метаданные если есть
-                metadata_file = models_dir / f"metadata_{latest_model.stem.split('_')[1]}.json"
-                if metadata_file.exists():
-                    import json
-                    with open(metadata_file, 'r') as f:
-                        metadata = json.load(f)
-                    model_predictor.metadata = metadata
-                
-                logger.info(f"✅ Модель успешно загружена: {latest_model.name}")
-                return True
-            else:
-                logger.warning("Файлы моделей не найдены")
-        else:
-            logger.warning("Директория models не существует")
-        
-        # Если модель не найдена, создаем заглушку
-        logger.warning("Создание заглушки модели для тестирования")
-        from src.models.pipeline import create_model_pipeline
-        dummy_model = create_model_pipeline('logistic_regression')
-        model_predictor = ModelPredictor(dummy_model)
-        model_predictor.metadata = {
-            'model_type': 'dummy',
-            'training_date': datetime.now().isoformat()
+# Pydantic модели
+class PredictionInput(BaseModel):
+    """Схема для входных данных предсказания"""
+    
+    LIMIT_BAL: float = Field(..., ge=0, description="Кредитный лимит")
+    SEX: int = Field(..., ge=1, le=2, description="Пол (1=мужской, 2=женский)")
+    EDUCATION: int = Field(..., ge=0, le=6, description="Образование")
+    MARRIAGE: int = Field(..., ge=0, le=3, description="Семейное положение")
+    AGE: int = Field(..., ge=18, le=100, description="Возраст")
+    PAY_0: int = Field(..., ge=-2, le=8, description="Статус платежа в сентябре")
+    PAY_2: int = Field(..., ge=-2, le=8, description="Статус платежа в августе")
+    PAY_3: int = Field(..., ge=-2, le=8, description="Статус платежа в июле")
+    PAY_4: int = Field(..., ge=-2, le=8, description="Статус платежа в июне")
+    PAY_5: int = Field(..., ge=-2, le=8, description="Статус платежа в мае")
+    PAY_6: int = Field(..., ge=-2, le=8, description="Статус платежа в апреле")
+    
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "LIMIT_BAL": 20000,
+                "SEX": 2,
+                "EDUCATION": 2,
+                "MARRIAGE": 1,
+                "AGE": 35,
+                "PAY_0": 2,
+                "PAY_2": 2,
+                "PAY_3": -1,
+                "PAY_4": -1,
+                "PAY_5": -2,
+                "PAY_6": -2
+            }
         }
-        
-        return True
-        
-    except Exception as e:
-        logger.error(f"Ошибка при загрузке модели: {e}")
-        model_predictor = None
-        return False
 
-@app.on_event("startup")
-async def startup_event():
-    """Событие при запуске приложения"""
-    logger.info("Запуск Credit Default Prediction API...")
-    load_model()
-    logger.info(f"API готов к работе. Версия: {API_VERSION}")
+class BatchPredictionInput(BaseModel):
+    """Схема для батчевого предсказания"""
+    records: List[PredictionInput]
 
+class PredictionOutput(BaseModel):
+    """Схема для выходных данных предсказания"""
+    prediction: int = Field(..., ge=0, le=1, description="Предсказание (0=нет дефолта, 1=дефолт)")
+    probability: float = Field(..., ge=0, le=1, description="Вероятность дефолта")
+    timestamp: str = Field(..., description="Время предсказания")
+    model_version: str = Field(default="1.0.0", description="Версия модели")
+    risk_level: str = Field(..., description="Уровень риска")
+    
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "prediction": 0,
+                "probability": 0.15,
+                "timestamp": "2024-02-06T10:30:00",
+                "model_version": "1.0.0",
+                "risk_level": "low"
+            }
+        }
+
+class HealthCheck(BaseModel):
+    """Статус здоровья API"""
+    status: str
+    timestamp: str
+    model_loaded: bool
+    api_version: str = "1.0.0"
+    
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "status": "healthy",
+                "timestamp": "2024-02-06T10:30:00",
+                "model_loaded": True,
+                "api_version": "1.0.0"
+            }
+        }
+
+class ModelInfo(BaseModel):
+    """Информация о модели"""
+    model_name: str = Field(default="CreditDefaultModel", description="Название модели")
+    model_type: str = Field(..., description="Тип модели")
+    model_version: str = Field(default="1.0.0", description="Версия модели")
+    training_date: Optional[str] = Field(None, description="Дата обучения")
+    feature_count: int = Field(..., description="Количество признаков")
+    is_dummy: bool = Field(default=False, description="Демо-модель")
+    accuracy: Optional[float] = Field(None, description="Точность модели")
+    
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "model_name": "CreditDefaultModel",
+                "model_type": "RandomForest",
+                "model_version": "1.0.0",
+                "feature_count": 23,
+                "is_dummy": False,
+                "accuracy": 0.78
+            }
+        }
+
+# Эндпоинты
 @app.get("/", include_in_schema=False)
 async def root():
     """Корневой эндпоинт"""
     return {
         "message": "Credit Default Prediction API",
-        "version": API_VERSION,
-        "docs": "/docs",
-        "health": "/health",
-        "predict": "/predict"
+        "version": "1.0.0",
+        "endpoints": {
+            "docs": "/docs",
+            "health": "/health",
+            "predict": "/predict",
+            "model_info": "/model/info",
+            "example": "/example"
+        }
     }
 
-@app.get("/health", response_model=HealthCheck, tags=["Мониторинг"])
+@app.get("/health", response_model=HealthCheck)
 async def health_check():
     """Проверка здоровья API"""
-    model_loaded = model_predictor is not None
-    
     return HealthCheck(
-        status="healthy" if model_loaded else "degraded",
+        status="healthy",
         timestamp=datetime.now().isoformat(),
-        model_loaded=model_loaded,
-        api_version=API_VERSION
+        model_loaded=model_predictor.model_loaded if 'model_predictor' in globals() else False
     )
 
-@app.get("/model/info", response_model=ModelInfo, tags=["Модель"])
+@app.get("/model/info", response_model=ModelInfo)
 async def get_model_info():
     """Получение информации о модели"""
-    if not model_predictor:
-        raise HTTPException(status_code=503, detail="Модель не загружена")
-    
-    metadata = model_predictor.metadata or {}
-    
-    return ModelInfo(
-        model_name="CreditDefaultModel",
-        model_version=metadata.get('model_version', '1.0.0'),
-        model_type=metadata.get('model_type', 'unknown'),
-        training_date=metadata.get('timestamp', datetime.now().isoformat()),
-        metrics=metadata.get('metrics', {}),
-        feature_count=metadata.get('feature_count', 23)
-    )
+    try:
+        if 'model_predictor' not in globals():
+            raise HTTPException(status_code=503, detail="Модель не инициализирована")
+        
+        info = model_predictor.get_model_info()
+        
+        return ModelInfo(
+            model_name="CreditDefaultModel",
+            model_type=info.get('model_type', 'unknown'),
+            model_version="1.0.0",
+            training_date=info.get('training_date'),
+            feature_count=info.get('feature_count', 0),
+            is_dummy=info.get('is_dummy', True),
+            accuracy=info.get('metadata', {}).get('accuracy')
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/predict", response_model=PredictionOutput, tags=["Предсказания"])
+@app.post("/predict", response_model=PredictionOutput)
 async def predict(data: PredictionInput):
     """
     Предсказание дефолта для одного клиента
@@ -162,85 +196,75 @@ async def predict(data: PredictionInput):
     - **MARRIAGE**: Семейное положение
     - **AGE**: Возраст
     - **PAY_0** до **PAY_6**: История платежей
-    - **BILL_AMT1** до **BILL_AMT6**: Суммы счетов
-    - **PAY_AMT1** до **PAY_AMT6**: Суммы платежей
     """
-    if not model_predictor:
-        raise HTTPException(status_code=503, detail="Модель не загружена")
-    
     try:
-        start_time = time.time()
+        if 'model_predictor' not in globals():
+            raise HTTPException(status_code=503, detail="Модель не загружена")
         
-        # Конвертируем входные данные в DataFrame
-        input_dict = data.to_dict()
-        input_df = pd.DataFrame([input_dict])
+        # Конвертируем в словарь
+        features = data.dict()
         
         # Делаем предсказание
-        prediction, probability = model_predictor.predict(input_df)
+        prediction, probability = model_predictor.predict_single(features)
         
-        processing_time = time.time() - start_time
-        
-        logger.info(f"Prediction: {prediction[0]}, Probability: {probability[0]:.3f}, Time: {processing_time:.3f}s")
+        # Определяем уровень риска
+        if probability > 0.7:
+            risk_level = "high"
+        elif probability > 0.4:
+            risk_level = "medium"
+        else:
+            risk_level = "low"
         
         return PredictionOutput(
-            prediction=int(prediction[0]),
-            probability=float(probability[0]),
-            prediction_time=datetime.now().isoformat(),
-            model_version=model_predictor.metadata.get('model_version', '1.0.0') if model_predictor.metadata else '1.0.0'
+            prediction=prediction,
+            probability=float(probability),
+            timestamp=datetime.now().isoformat(),
+            risk_level=risk_level
         )
         
     except Exception as e:
-        logger.error(f"Ошибка предсказания: {e}")
         raise HTTPException(status_code=500, detail=f"Ошибка предсказания: {str(e)}")
 
-@app.post("/predict/batch", response_model=BatchPredictionOutput, tags=["Предсказания"])
+@app.post("/predict/batch")
 async def predict_batch(data: BatchPredictionInput):
-    """
-    Батчевое предсказание дефолта для нескольких клиентов
-    """
-    if not model_predictor:
-        raise HTTPException(status_code=503, detail="Модель не загружена")
-    
+    """Батчевое предсказание"""
     try:
-        start_time = time.time()
+        if 'model_predictor' not in globals():
+            raise HTTPException(status_code=503, detail="Модель не загружена")
         
-        # Конвертируем входные данные в DataFrame
-        records = [record.to_dict() for record in data.records]
-        input_df = pd.DataFrame(records)
+        # Конвертируем в DataFrame
+        records = [record.dict() for record in data.records]
+        df = pd.DataFrame(records)
         
         # Делаем предсказания
-        predictions, probabilities = model_predictor.predict(input_df)
+        predictions, probabilities = model_predictor.predict(df)
         
         # Формируем ответ
-        output_predictions = []
-        for pred, prob in zip(predictions, probabilities):
-            output_predictions.append(
-                PredictionOutput(
-                    prediction=int(pred),
-                    probability=float(prob),
-                    prediction_time=datetime.now().isoformat(),
-                    model_version=model_predictor.metadata.get('model_version', '1.0.0') if model_predictor.metadata else '1.0.0'
-                )
-            )
+        results = []
+        for i, (pred, prob) in enumerate(zip(predictions, probabilities)):
+            risk_level = "high" if prob > 0.7 else "medium" if prob > 0.4 else "low"
+            
+            results.append({
+                "id": i + 1,
+                "prediction": int(pred),
+                "probability": float(prob),
+                "risk_level": risk_level
+            })
         
-        processing_time = time.time() - start_time
-        
-        logger.info(f"Batch prediction: {len(predictions)} records, Time: {processing_time:.3f}s")
-        
-        return BatchPredictionOutput(
-            predictions=output_predictions,
-            total_records=len(predictions),
-            processing_time=processing_time
-        )
+        return {
+            "total": len(results),
+            "predictions": results,
+            "timestamp": datetime.now().isoformat(),
+            "model_version": "1.0.0"
+        }
         
     except Exception as e:
-        logger.error(f"Ошибка батчевого предсказания: {e}")
-        raise HTTPException(status_code=500, detail=f"Ошибка предсказания: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/features/example", tags=["Утилиты"])
-async def get_example_features():
-    """Получение примера входных данных"""
-    example = {
+@app.get("/example")
+async def get_example():
+    """Пример входных данных"""
+    return {
         "LIMIT_BAL": 20000,
         "SEX": 2,
         "EDUCATION": 2,
@@ -251,51 +275,23 @@ async def get_example_features():
         "PAY_3": -1,
         "PAY_4": -1,
         "PAY_5": -2,
-        "PAY_6": -2,
-        "BILL_AMT1": 3913,
-        "BILL_AMT2": 3102,
-        "BILL_AMT3": 689,
-        "BILL_AMT4": 0,
-        "BILL_AMT5": 0,
-        "BILL_AMT6": 0,
-        "PAY_AMT1": 0,
-        "PAY_AMT2": 689,
-        "PAY_AMT3": 0,
-        "PAY_AMT4": 0,
-        "PAY_AMT5": 0,
-        "PAY_AMT6": 0
+        "PAY_6": -2
     }
-    
-    return JSONResponse(content=example)
 
-@app.post("/validate", tags=["Утилиты"])
-async def validate_input(data: PredictionInput):
-    """
-    Валидация входных данных без предсказания
-    """
+@app.get("/test")
+async def test_endpoint():
+    """Тестовый эндпоинт для проверки"""
     return {
-        "valid": True,
-        "message": "Данные прошли валидацию",
+        "status": "ok",
+        "python_version": sys.version,
+        "numpy_version": np.__version__,
+        "pandas_version": pd.__version__,
         "timestamp": datetime.now().isoformat()
     }
 
-@app.get("/metrics", tags=["Мониторинг"])
-async def get_api_metrics():
-    """Получение метрик API"""
-    uptime = (datetime.now() - START_TIME).total_seconds()
-    
-    return {
-        "uptime_seconds": uptime,
-        "uptime_human": str(datetime.now() - START_TIME),
-        "start_time": START_TIME.isoformat(),
-        "current_time": datetime.now().isoformat(),
-        "api_version": API_VERSION,
-        "model_loaded": model_predictor is not None
-    }
-
+# Обработчики ошибок
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request, exc):
-    """Обработчик исключений HTTP"""
     return JSONResponse(
         status_code=exc.status_code,
         content={
@@ -307,49 +303,17 @@ async def http_exception_handler(request, exc):
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request, exc):
-    """Обработчик общих исключений"""
-    logger.error(f"Необработанное исключение: {exc}", exc_info=True)
-    
     return JSONResponse(
         status_code=500,
         content={
-            "error": "Внутренняя ошибка сервера",
+            "error": "Internal server error",
             "detail": str(exc),
             "timestamp": datetime.now().isoformat()
         }
     )
 
-def custom_openapi():
-    """Кастомная OpenAPI схема"""
-    if app.openapi_schema:
-        return app.openapi_schema
-    
-    openapi_schema = get_openapi(
-        title=app.title,
-        version=app.version,
-        description=app.description,
-        routes=app.routes,
-    )
-    
-    # Добавляем примеры
-    openapi_schema["paths"]["/predict"]["post"]["responses"]["200"]["content"][
-        "application/json"]["example"] = {
-            "prediction": 0,
-            "probability": 0.15,
-            "prediction_time": "2024-01-15T10:30:00",
-            "model_version": "1.0.0"
-        }
-    
-    app.openapi_schema = openapi_schema
-    return app.openapi_schema
-
-app.openapi = custom_openapi
-
 if __name__ == "__main__":
-    uvicorn.run(
-        "app:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True,
-        log_level="info"
-    )
+    print("Запуск API...")
+    print(f"Python: {sys.version}")
+    print(f"Рабочая директория: {Path.cwd()}")
+    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)
